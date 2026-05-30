@@ -1,0 +1,12 @@
+{
+	"folders": [
+		{
+			"path": "../.."
+		},
+		{
+			"name": "agents-custom-mesh-16-electrodes-imaging",
+			"path": ".."
+		}
+	],
+	"settings": {}
+}
