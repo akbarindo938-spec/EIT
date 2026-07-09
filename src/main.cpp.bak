@@ -1,0 +1,298 @@
+/**
+ * src/main.cpp
+ * ============
+ * AD5933 - Uji Sinyal 50 kHz (dengan I2C Scanner Debug)
+ * ESP32-S3-WROOM-N16R8 | PlatformIO Arduino
+ *
+ * Wiring ESP32-S3 -> AD5933:
+ *   GPIO 8  (SDA) -> AD5933 SDA
+ *   GPIO 9  (SCL) -> AD5933 SCL
+ *   GND           -> AD5933 GND
+ *   5V atau 3.3V  -> AD5933 VCC
+ *
+ * Osiloskop:
+ *   Merah (CH1)  -> pin tengah SMA "DDS-OUT"
+ *   Hitam (GND)  -> ring luar SMA "DDS-OUT"
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+
+// ============================================================
+// KONFIGURASI
+// ============================================================
+#define SDA_PIN         8
+#define SCL_PIN         9
+#define TARGET_FREQ_HZ  50000UL
+#define R_CAL_OHM       10000.0f
+
+// LED onboard ESP32-S3-WROOM (RGB WS2812 di GPIO 48, atau LED biasa)
+// Jika tidak ada LED, biarkan saja - tidak mengganggu
+#define LED_PIN         2   // atau 48 jika RGB
+
+// ============================================================
+// AD5933 Register & Commands
+// ============================================================
+#define AD5933_ADDR     0x0D
+
+#define REG_CTRL_HIGH   0x80
+#define REG_CTRL_LOW    0x81
+#define REG_FREQ_H      0x82
+#define REG_FREQ_M      0x83
+#define REG_FREQ_L      0x84
+#define REG_INC_H       0x85
+#define REG_INC_M       0x86
+#define REG_INC_L       0x87
+#define REG_NUM_INC_H   0x88
+#define REG_NUM_INC_L   0x89
+#define REG_SETTLING_H  0x8A
+#define REG_SETTLING_L  0x8B
+#define REG_STATUS      0x8F
+#define REG_TEMP_H      0x92
+#define REG_TEMP_L      0x93
+#define REG_REAL_H      0x94
+#define REG_IMAG_H      0x96
+
+#define CMD_INIT_FREQ   0x10
+#define CMD_START_SWEEP 0x20
+#define CMD_MEAS_TEMP   0x90
+#define CMD_POWER_DOWN  0xA0
+#define CMD_STANDBY     0xB0
+
+#define VOLT_2Vpp       0x00
+#define PGA_X1          0x01
+#define CLK_INTERNAL    0x00
+#define MCLK_HZ         16776000UL
+#define STATUS_DATA_OK  0x02
+#define STATUS_TEMP_OK  0x01
+
+#define CTRL_BASE       ((VOLT_2Vpp << 1) | PGA_X1)
+
+// ============================================================
+// I2C SCANNER - cari semua perangkat di bus
+// ============================================================
+void i2c_scan() {
+    Serial.println();
+    Serial.println("  [I2C Scan] Mencari perangkat...");
+    int found = 0;
+    for (uint8_t addr = 1; addr < 127; addr++) {
+        Wire.beginTransmission(addr);
+        uint8_t err = Wire.endTransmission();
+        if (err == 0) {
+            Serial.printf("  [I2C Scan] Ditemukan: 0x%02X", addr);
+            if (addr == AD5933_ADDR) {
+                Serial.println(" << AD5933 OK!");
+            } else {
+                Serial.println();
+            }
+            found++;
+        }
+    }
+    if (found == 0) {
+        Serial.println("  [I2C Scan] Tidak ada perangkat!");
+        Serial.println("  Periksa wiring:");
+        Serial.printf("  - SDA -> GPIO %d\n", SDA_PIN);
+        Serial.printf("  - SCL -> GPIO %d\n", SCL_PIN);
+        Serial.println("  - GND terhubung");
+        Serial.println("  - VCC terhubung (5V atau 3.3V)");
+    }
+    Serial.printf("  [I2C Scan] Total: %d perangkat\n", found);
+}
+
+// ============================================================
+// AD5933 Driver
+// ============================================================
+void ad_write(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(AD5933_ADDR);
+    Wire.write(reg);
+    Wire.write(val);
+    Wire.endTransmission();
+}
+
+uint8_t ad_read(uint8_t reg) {
+    Wire.beginTransmission(AD5933_ADDR);
+    Wire.write(reg);
+    Wire.endTransmission(false);
+    Wire.requestFrom((uint8_t)AD5933_ADDR, (uint8_t)1);
+    return Wire.available() ? Wire.read() : 0xFF;
+}
+
+int16_t ad_read16(uint8_t reg_h) {
+    uint8_t hi = ad_read(reg_h);
+    uint8_t lo = ad_read(reg_h + 1);
+    return (int16_t)((uint16_t)(hi << 8) | lo);
+}
+
+uint32_t freq_to_code(uint32_t hz) {
+    double c = ((double)hz / ((double)MCLK_HZ / 4.0)) * (double)(1UL << 27);
+    return ((uint32_t)c) & 0xFFFFFF;
+}
+
+void write_freq_reg(uint8_t reg, uint32_t hz) {
+    uint32_t c = freq_to_code(hz);
+    ad_write(reg,     (c >> 16) & 0xFF);
+    ad_write(reg + 1, (c >>  8) & 0xFF);
+    ad_write(reg + 2,  c        & 0xFF);
+}
+
+void ad_cmd(uint8_t cmd) {
+    ad_write(REG_CTRL_HIGH, cmd | CTRL_BASE);
+}
+
+void ad_reset() {
+    ad_write(REG_CTRL_HIGH, CMD_STANDBY | CTRL_BASE);
+    ad_write(REG_CTRL_LOW,  CLK_INTERNAL);
+    delay(5);
+}
+
+void ad_set_freq(uint32_t hz) {
+    write_freq_reg(REG_FREQ_H, hz);
+    ad_write(REG_INC_H, 0); ad_write(REG_INC_M, 0); ad_write(REG_INC_L, 0);
+    ad_write(REG_NUM_INC_H, 0); ad_write(REG_NUM_INC_L, 0);
+    ad_write(REG_SETTLING_H, 0); ad_write(REG_SETTLING_L, 15);
+}
+
+// Keluarkan sinyal DDS di VOUT (tanpa ADC)
+void ad_start_output() {
+    ad_cmd(CMD_STANDBY);
+    delay(5);
+    ad_cmd(CMD_INIT_FREQ);   // <-- VOUT output sinyal di sini
+    delay(5);
+}
+
+void ad_power_down() {
+    ad_cmd(CMD_POWER_DOWN);
+}
+
+bool ad_detect() {
+    Wire.beginTransmission(AD5933_ADDR);
+    return (Wire.endTransmission() == 0);
+}
+
+float ad_temperature() {
+    ad_cmd(CMD_MEAS_TEMP);
+    uint32_t t0 = millis();
+    while (millis() - t0 < 500) {
+        if (ad_read(REG_STATUS) & STATUS_TEMP_OK) break;
+        delay(1);
+    }
+    uint8_t hi = ad_read(REG_TEMP_H);
+    uint8_t lo = ad_read(REG_TEMP_L);
+    int16_t raw = (int16_t)(((hi & 0x1F) << 8) | lo);
+    if (hi & 0x10) raw -= 8192;
+    return raw / 32.0f;
+}
+
+// ============================================================
+// LED helper
+// ============================================================
+void blink(int n, int on_ms = 100, int off_ms = 100) {
+    for (int i = 0; i < n; i++) {
+        digitalWrite(LED_PIN, HIGH);
+        delay(on_ms);
+        digitalWrite(LED_PIN, LOW);
+        delay(off_ms);
+    }
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+void setup() {
+    pinMode(LED_PIN, OUTPUT);
+    digitalWrite(LED_PIN, LOW);
+
+    // USB CDC: tunggu sampai Serial benar-benar siap
+    Serial.begin(115200);
+    uint32_t t0 = millis();
+    while (!Serial && (millis() - t0 < 5000)) {
+        delay(10);   // tunggu max 5 detik
+    }
+    delay(500);
+
+    Serial.println();
+    Serial.println("==================================================");
+    Serial.println("  AD5933 - Uji Sinyal Osiloskop 50 kHz");
+    Serial.println("  ESP32-S3-WROOM-N16R8");
+    Serial.println("==================================================");
+    Serial.printf("  SDA GPIO : %d\n", SDA_PIN);
+    Serial.printf("  SCL GPIO : %d\n", SCL_PIN);
+    Serial.printf("  Freq     : %lu kHz\n", TARGET_FREQ_HZ / 1000);
+
+    // Init I2C
+    Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.setClock(100000);   // 100 kHz dulu (lebih stabil untuk debug)
+    delay(100);
+
+    // I2C Scanner dulu
+    i2c_scan();
+
+    // Tunggu chip AD5933 ditemukan (loop sampai ketemu)
+    Serial.println();
+    Serial.print("  Menunggu AD5933 di 0x0D");
+    int retry = 0;
+    while (!ad_detect()) {
+        Serial.print(".");
+        blink(1, 50, 50);
+        delay(500);
+        retry++;
+        if (retry % 10 == 0) {
+            Serial.println();
+            Serial.println("  Chip belum ditemukan. Cek wiring!");
+            i2c_scan();
+            Serial.print("  Menunggu");
+        }
+    }
+    Serial.println(" OK!");
+    blink(3, 200, 200);   // 3x kedip = chip ditemukan
+
+    // Baca suhu
+    ad_reset();
+    float temp = ad_temperature();
+    Serial.printf("  Suhu chip: %.1f C\n", temp);
+
+    // Hitung freq code
+    uint32_t fc = freq_to_code(TARGET_FREQ_HZ);
+    Serial.printf("  FreqCode : 0x%06lX\n", fc);
+    Serial.printf("  Periode  : %.2f us\n", 1e6f / (float)TARGET_FREQ_HZ);
+
+    // Konfigurasi dan mulai output sinyal
+    ad_reset();
+    ad_set_freq(TARGET_FREQ_HZ);
+    ad_start_output();   // VOUT aktif sekarang!
+
+    // LED nyala terus = sinyal aktif
+    digitalWrite(LED_PIN, HIGH);
+
+    Serial.println();
+    Serial.println("==================================================");
+    Serial.printf("  VOUT OUTPUT %lu kHz AKTIF!\n", TARGET_FREQ_HZ / 1000);
+    Serial.println("==================================================");
+    Serial.println();
+    Serial.println("  Setting Osiloskop (FNIRSI DSO-TC3):");
+    Serial.printf("  - Time/Div : %.1f us\n", 1e6f / (float)TARGET_FREQ_HZ / 4.0f);
+    Serial.println("  - Volt/Div : 500 mV");
+    Serial.println("  - Coupling : AC");
+    Serial.println("  - Trigger  : Auto");
+    Serial.println();
+    Serial.println("  Probe:");
+    Serial.println("  - Merah -> pin tengah SMA DDS-OUT");
+    Serial.println("  - Hitam -> ring luar SMA DDS-OUT");
+}
+
+// ============================================================
+// LOOP
+// ============================================================
+void loop() {
+    static uint32_t t_last = 0;
+    static uint32_t count  = 0;
+
+    if (millis() - t_last >= 2000) {
+        t_last = millis();
+        count++;
+        Serial.printf("  [%lus] VOUT %lu kHz aktif | Status reg: 0x%02X\n",
+                      count * 2,
+                      TARGET_FREQ_HZ / 1000,
+                      ad_read(REG_STATUS));
+    }
+}
