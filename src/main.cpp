@@ -1,11 +1,9 @@
-/**
- * EIT 4-MUX — AD5933 + ESP32-S3 + 4x CD74HC4067
- * WIRING: SDA=GPIO8, SCL=GPIO9
- *   MUX_HC: GPIO 4,5,6,7   MUX_LC: GPIO 10,11,12,13
- *   MUX_HP: GPIO 14,15,16,17  MUX_LP: GPIO 18,19,20,21
- * COMMANDS: hc N / lc N / hp N / lp N / inj A B / m / e / c R / status / scan /
- * r / t / ?
- */
+// EIT 4-MUX — AD5933 + ESP32-S3 + 4x CD74HC4067
+// WIRING: SDA=GPIO8, SCL=GPIO9
+//   MUX_HC: GPIO 4,5,6,7   MUX_LC: GPIO 10,11,12,13
+//  MUX_HP: GPIO 14,15,16,17  MUX_LP: GPIO 18,19,20,21
+// COMMANDS: hc N / lc N / hp N / lp N / inj A B / m / e / c R / status / scan /
+// r / t / ?
 #include <Arduino.h>
 #include <Wire.h>
 #include <math.h>
@@ -119,8 +117,8 @@ void write_freq(uint32_t hz) {
   ad_write(REG_INC_L, 0);
   ad_write(REG_NINC_H, 0);
   ad_write(REG_NINC_L, 0);
-  ad_write(REG_SETT_H, 0x01);
-  ad_write(REG_SETT_L, 0xF4); // 500 settling cycles
+  ad_write(REG_SETT_H, 0x00);
+  ad_write(REG_SETT_L, 0x64); // 100 settling cycles
 }
 
 bool start_dds() {
@@ -205,9 +203,9 @@ Imp measure() {
     return d;
   }
   ad_ctrl(CMD_REPEAT_FREQ);
-  delay(30);
+  delay(3);
   uint32_t t0 = millis();
-  while (millis() - t0 < 600) {
+  while (millis() - t0 < 50) {
     if (ad_read(REG_STATUS) & 0x02) {
       d.re = (int16_t)((ad_read(REG_REAL_H) << 8) | ad_read(REG_REAL_L));
       d.im = (int16_t)((ad_read(REG_IMAG_H) << 8) | ad_read(REG_IMAG_L));
@@ -262,15 +260,16 @@ void eit_sweep() {
     return;
   }
   Serial.println("\n--- EIT SWEEP START ---");
-  Serial.println("HC,LC,HP,LP,Real,Imag,Mag,Z");
+  Serial.println("idx,HC,LC,HP,LP,Real,Imag,Mag,Z");
   uint32_t t0 = millis();
   int cnt = 0;
+  int meas_idx = 0;
 
   for (uint8_t inj = 0; inj < 16; inj++) {
     uint8_t hc = inj, lc = (inj + 1) % 16;
     set_mux(MUX_HC, hc);
     set_mux(MUX_LC, lc);
-    delay(5);
+    delay(1);
 
     for (uint8_t v = 0; v < 16; v++) {
       uint8_t hp = v, lp = (v + 1) % 16;
@@ -278,13 +277,14 @@ void eit_sweep() {
         continue;
       set_mux(MUX_HP, hp);
       set_mux(MUX_LP, lp);
-      delay(3);
+      delay(1);
       Imp d = measure();
       if (d.ok) {
-        Serial.printf("%d,%d,%d,%d,%d,%d,%.2f,%.4f\n", hc, lc, hp, lp, d.re,
-                      d.im, d.mag, calibrated ? d.z : 0.0);
+        Serial.printf("%d,%d,%d,%d,%d,%d,%d,%.2f,%.4f\n", meas_idx, hc, lc, hp,
+                      lp, d.re, d.im, d.mag, calibrated ? d.z : 0.0);
         cnt++;
       }
+      meas_idx++;
     }
   }
   // Restore
@@ -297,6 +297,61 @@ void eit_sweep() {
   set_mux(MUX_HP, ch_hp);
   set_mux(MUX_LP, ch_lp);
   Serial.printf("--- SWEEP END: %d data, %lums ---\n\n", cnt, millis() - t0);
+}
+
+/**
+ * sim_sweep — Sweep khusus untuk GREIT simulasi (256 titik).
+ * Pengukuran pada elektroda injeksi TIDAK DILEWATI.
+ */
+void sim_sweep() {
+  if (!ad_found) {
+    Serial.println("[ERR] AD5933 tidak tersambung");
+    return;
+  }
+  Serial.println("\n=== SIM SWEEP START ===");
+  Serial.println("meas_idx,HC,LC,HP,LP,Re,Im,Mag,Z_ohm");
+  uint32_t t0 = millis();
+  int cnt = 0;
+  int meas_idx = 0;
+
+  for (uint8_t inj = 0; inj < 16; inj++) {
+    uint8_t hc = inj;
+    uint8_t lc = (inj + 1) % 16;
+    set_mux(MUX_HC, hc);
+    set_mux(MUX_LC, lc);
+    delay(5);
+
+    for (uint8_t v = 0; v < 16; v++) {
+      uint8_t hp = v;
+      uint8_t lp = (v + 1) % 16;
+      if (hp == lp)
+        continue;
+      set_mux(MUX_HP, hp);
+      set_mux(MUX_LP, lp);
+      delay(3);
+      Imp d = measure();
+      if (d.ok) {
+        Serial.printf("%d,%d,%d,%d,%d,%d,%d,%.2f,%.4f\n", meas_idx, hc, lc, hp,
+                      lp, d.re, d.im, d.mag, calibrated ? d.z : 0.0);
+        cnt++;
+      } else {
+        Serial.printf("%d,%d,%d,%d,%d,NaN,NaN,NaN,-1.0000\n", meas_idx, hc, lc,
+                      hp, lp);
+      }
+      meas_idx++;
+    }
+  }
+  // Restore
+  ch_hc = 0;
+  ch_lc = 1;
+  ch_hp = 2;
+  ch_lp = 3;
+  set_mux(MUX_HC, ch_hc);
+  set_mux(MUX_LC, ch_lc);
+  set_mux(MUX_HP, ch_hp);
+  set_mux(MUX_LP, ch_lp);
+  Serial.printf("=== SIM SWEEP END: %d data valid dari %d total, %lums ===\n\n",
+                cnt, meas_idx, millis() - t0);
 }
 
 // ── TEMPERATURE ─────────────────────────────────────────────────
@@ -354,6 +409,7 @@ void print_menu() {
   Serial.println("  inj A B   - Set HC=A LC=B, auto HP/LP");
   Serial.println("  m         - Ukur impedansi");
   Serial.println("  e         - Full EIT sweep");
+  Serial.println("  sim       - *** Sweep GREIT simulasi (256 titik) ***");
   Serial.println("  c R       - Kalibrasi (contoh: c 1000)");
   Serial.println("  status    - Status channel");
   Serial.println("  scan      - Scan I2C bus");
@@ -516,6 +572,12 @@ void loop() {
   // e - EIT sweep
   if (cmd == "e") {
     eit_sweep();
+    return;
+  }
+
+  // sim - Sweep untuk GREIT simulasi (256 titik)
+  if (cmd == "sim") {
+    sim_sweep();
     return;
   }
 
